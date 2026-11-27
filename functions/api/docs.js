@@ -58,12 +58,49 @@ async function save(env, doc, editing) {
   }
   return json({ok:true, id:String(doc.id), savedAt});
 }
+const HISTORY_PAGE_SIZE = 30;
+const utf8 = new TextEncoder();
+function compareBinary(left, right) {
+  const a = utf8.encode(left), b = utf8.encode(right);
+  for (let i=0; i<Math.min(a.length,b.length); i++) if (a[i] !== b[i]) return a[i]-b[i];
+  return a.length-b.length;
+}
+async function historyPage(dbs, params) {
+  const beforeTime = params.get("beforeTime"), beforeId = params.get("beforeId");
+  const past = beforeTime !== null || beforeId !== null;
+  if (past && (!beforeTime || beforeTime.length > 128 || !beforeId || beforeId.length > 512)) {
+    return json({error:"Invalid history position. Reload recent documents and try again."},400);
+  }
+  const max = HISTORY_PAGE_SIZE + 1;
+  // Merge in the same order as SQLite's BINARY text collation. saved_at may be shared by many records.
+  const sort = " ORDER BY saved_at DESC, id DESC LIMIT ?";
+  const where = past ? " WHERE (saved_at,id) < (?,?)" : "";
+  const args = past ? [beforeTime,beforeId,max] : [max];
+  const batches = await Promise.all(dbs.map(db => db.prepare("SELECT id, saved_at FROM documents"+where+sort).bind(...args).all()));
+  const candidates = batches.flatMap(({results},shard) => (results || []).map(row => ({...row,shard})))
+    .sort((a,b) => compareBinary(b.saved_at,a.saved_at) || compareBinary(b.id,a.id));
+  const page = candidates.slice(0,HISTORY_PAGE_SIZE);
+  const wanted = dbs.map(() => []);
+  page.forEach(row => wanted[row.shard].push(row.id));
+  const rows = await Promise.all(wanted.map(async (ids,shard) => {
+    if (!ids.length) return new Map();
+    const {results} = await dbs[shard].prepare("SELECT id, data, saved_at FROM documents WHERE id IN ("+ids.map(()=>"?").join(",")+")")
+      .bind(...ids).all();
+    return new Map((results || []).map(row => [row.id,parseRow(row)]));
+  }));
+  const documents = page.map(row => rows[row.shard].get(row.id)).filter(Boolean);
+  const last = page.at(-1);
+  const nextCursor = candidates.length > HISTORY_PAGE_SIZE ? {savedAt:last.saved_at,id:last.id} : null;
+  return json({documents,nextCursor});
+}
 export async function onRequestGet({request, env}) {
   const outdated = requireCurrentClient(request);
   if (outdated) return outdated;
   const dbs = databases(env);
   if (!dbs) return json({error:"D1 storage is not fully configured. Bind DB_1 through DB_10 to the ten SLV databases, then redeploy."}, 503);
   try {
+    const params = new URL(request.url).searchParams;
+    if (params.get("history") === "paged") return await historyPage(dbs,params);
     const batches = await Promise.all(dbs.map(db => db.prepare("SELECT id, data, saved_at FROM documents ORDER BY saved_at DESC LIMIT 500").all()));
     const documents = batches.flatMap(result => (result.results || []).map(parseRow).filter(Boolean))
       .sort((a,b) => String(b.savedAt || "").localeCompare(String(a.savedAt || ""))).slice(0,500);

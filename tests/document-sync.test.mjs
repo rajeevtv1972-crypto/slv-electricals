@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
+import { onRequest as authenticate } from "../functions/api/_middleware.js";
+import { createSession } from "../functions/_shared/auth.js";
 import { onRequestGet, onRequestPost, onRequestPut, onRequestDelete } from "../functions/api/docs.js";
 
 const schema = readFileSync(new URL("../schema.sql", import.meta.url), "utf8");
@@ -28,15 +30,15 @@ function workspace(t, shardCount = 1) {
   }));
   const env = shardCount === 1 ? {DB:bindings[0]} :
     Object.fromEntries(bindings.map((binding, index) => ["DB_"+(index+1), binding]));
-  const call = (method, body, {version="2", id} = {}) => handlers[method]({
+  const call = (method, body, {version="2", id, query=""} = {}) => handlers[method]({
     env,
-    request:new Request("https://example.test/api/docs"+(id ? "?id="+encodeURIComponent(id) : ""), {
+    request:new Request("https://example.test/api/docs"+(id ? "?id="+encodeURIComponent(id) : query), {
       method, headers:version ? {"X-SLV-Documents-Version":version} : {},
       ...(body === undefined ? {} : {body:JSON.stringify(body)}),
     }),
   });
   const list = async () => (await (await call("GET")).json()).documents;
-  return {raw, call, list};
+  return {raw, call, list, env};
 }
 
 test("outdated tabs cannot load the import-triggering list or change shared records", async t => {
@@ -88,4 +90,54 @@ test("parallel creates with the same identifier do not overwrite each other", as
   const responses = await Promise.all([call("POST",first), call("POST",second)]);
   assert.deepEqual(responses.map(res => res.status).sort(), [200,409]);
   assert.deepEqual(await list(), [responses[0].status === 200 ? first : second]);
+});
+
+
+test("paged history reaches past 500 across ten shards with no gaps at tied dates", async t => {
+  const {raw,call,list} = workspace(t,10);
+  const date="2026-01-01T00:00:00.000Z";
+  const all=[];
+  for (let shard=0; shard<10; shard++) {
+    const insert=raw[shard].prepare("INSERT INTO documents (id, number, type, customer, data, saved_at) VALUES (?, ?, ?, ?, ?, ?)");
+    for (let i=0; i<53; i++) {
+      const id="fictional-"+String(shard*53+i).padStart(3,"0");
+      const d=fixture(id,{savedAt:i%2?date:"2026-07-01T09:00:00.000Z"});
+      all.push(d);
+      insert.run(id,d.number,d.type,d.customer,JSON.stringify(d),d.savedAt);
+    }
+  }
+  assert.equal((await list()).length,500);
+  let q="?history=paged", actual=[], pages=0;
+  do {
+    const response=await call("GET",undefined,{query:q});
+    assert.equal(response.status,200);
+    const {documents,nextCursor}=await response.json();
+    actual.push(...documents);
+    assert.ok(documents.length>0 && documents.length<=30);
+    assert.ok(++pages<=18);
+    q=nextCursor?"?history=paged&"+new URLSearchParams({beforeTime:nextCursor.savedAt,beforeId:nextCursor.id}):null
+  } while (q);
+  const cmp=(a,b)=>Buffer.compare(Buffer.from(b),Buffer.from(a));
+  all.sort((a,b)=>cmp(a.savedAt,b.savedAt)||cmp(a.id,b.id));
+  assert.deepEqual(actual.map(d=>d.id),all.map(d=>d.id));
+  assert.equal(actual.length,530);
+  assert.equal(pages,18);
+  assert.equal((await call("GET",undefined,{query:"?history=paged&beforeId=missing-date"})).status,400);
+});
+
+test("the existing login middleware protects paged history", async t => {
+ const {env}=workspace(t,10);
+ env.SESSION_SECRET="fixture-only-secret";
+ const url="https://example.test/api/docs?history=paged";
+ const go=(cookie)=> {
+  const request=new Request(url,{headers:{"X-SLV-Documents-Version":"2",...(cookie?{Cookie:cookie}:{})}});
+  return authenticate({request,env,next:()=>onRequestGet({request,env})});
+ };
+ const anon=await go(null);
+ assert.equal(anon.status,401);
+ const cookie=(await createSession(env)).split(";")[0];
+ const ok=await go(cookie);
+ assert.equal(ok.status,200);
+ assert.equal(ok.headers.get("Cache-Control"),"no-store");
+ assert.deepEqual(await ok.json(),{documents:[],nextCursor:null});
 });
