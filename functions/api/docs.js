@@ -9,7 +9,11 @@ function databases(env) {
   if (!hasAdditionalBinding && env.DB) return [env.DB];
   return null;
 }
-function ready(env) { return !!databases(env); }
+function requireCurrentClient(request) {
+  // Old tabs treated a recent-history response as an import trigger and rewrote their local backup.
+  if (request.headers.get("X-SLV-Documents-Version") === "2") return null;
+  return json({error:"This tab is using an older version. Copy any unsaved work, then reload the page before using shared documents."}, 409);
+}
 function parseRow(row) {
   try { const d = JSON.parse(row.data); return {...d, id:row.id, savedAt:row.saved_at || d.savedAt}; }
   catch { return null; }
@@ -26,7 +30,7 @@ async function findExistingShard(dbs, id) {
   }
   return null;
 }
-async function save(env, doc) {
+async function save(env, doc, editing) {
   const dbs = databases(env);
   if (!dbs) return json({error:"D1 storage is not fully configured. Bind DB_1 through DB_10 to the ten SLV databases, then redeploy."}, 503);
   if (!doc || typeof doc !== "object" || !doc.id || !doc.number || !doc.customer || !Array.isArray(doc.items)) {
@@ -35,13 +39,28 @@ async function save(env, doc) {
   const serialized = JSON.stringify(doc);
   if (serialized.length > 900000) return json({error:"Document is too large."}, 413);
   const savedAt = doc.savedAt || new Date().toISOString();
-  const existingDb = await findExistingShard(dbs, doc.id);
-  const target = existingDb || dbs[shardFor(doc.id, dbs.length)];
-  await target.prepare("INSERT INTO documents (id, number, type, customer, doc_date, total, data, saved_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET number=excluded.number, type=excluded.type, customer=excluded.customer, doc_date=excluded.doc_date, total=excluded.total, data=excluded.data, saved_at=excluded.saved_at")
-    .bind(String(doc.id), String(doc.number), String(doc.type || "quotation"), String(doc.customer), String(doc.date || ""), Number(doc.totals?.total || 0), serialized, savedAt).run();
+  const id = String(doc.id);
+  const existingDb = await findExistingShard(dbs, id);
+  const values = [String(doc.number), String(doc.type || "quotation"), String(doc.customer), String(doc.date || ""), Number(doc.totals?.total || 0), serialized, savedAt];
+  if (editing) {
+    const missing = () => json({error:"This document no longer exists in shared history. Your changes were not saved."}, 409);
+    if (!existingDb) return missing();
+    const result = await existingDb.prepare("UPDATE documents SET number=?, type=?, customer=?, doc_date=?, total=?, data=?, saved_at=? WHERE id=?")
+      .bind(...values, id).run();
+    if (!result.meta.changes) return missing();
+  } else {
+    const duplicate = () => json({error:"This document already exists in shared history. No saved document was overwritten."}, 409);
+    if (existingDb) return duplicate();
+    const target = dbs[shardFor(id, dbs.length)];
+    const result = await target.prepare("INSERT INTO documents (id, number, type, customer, doc_date, total, data, saved_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO NOTHING")
+      .bind(id, ...values).run();
+    if (!result.meta.changes) return duplicate();
+  }
   return json({ok:true, id:String(doc.id), savedAt});
 }
-export async function onRequestGet({env}) {
+export async function onRequestGet({request, env}) {
+  const outdated = requireCurrentClient(request);
+  if (outdated) return outdated;
   const dbs = databases(env);
   if (!dbs) return json({error:"D1 storage is not fully configured. Bind DB_1 through DB_10 to the ten SLV databases, then redeploy."}, 503);
   try {
@@ -54,14 +73,18 @@ export async function onRequestGet({env}) {
   }
 }
 export async function onRequestPost({request, env}) {
-  if (!ready(env)) return json({error:"D1 storage is not fully configured. Bind DB_1 through DB_10 to the ten SLV databases, then redeploy."}, 503);
-  try { return await save(env, await request.json()); } catch { return json({error:"Could not save document. Check that schema.sql was run on every bound database."}, 500); }
+  const outdated = requireCurrentClient(request);
+  if (outdated) return outdated;
+  try { return await save(env, await request.json(), false); } catch { return json({error:"Could not save document. Check that schema.sql was run on every bound database."}, 500); }
 }
 export async function onRequestPut({request, env}) {
-  if (!ready(env)) return json({error:"D1 storage is not fully configured. Bind DB_1 through DB_10 to the ten SLV databases, then redeploy."}, 503);
-  try { return await save(env, await request.json()); } catch { return json({error:"Could not update document. Check that schema.sql was run on every bound database."}, 500); }
+  const outdated = requireCurrentClient(request);
+  if (outdated) return outdated;
+  try { return await save(env, await request.json(), true); } catch { return json({error:"Could not update document. Check that schema.sql was run on every bound database."}, 500); }
 }
 export async function onRequestDelete({request, env}) {
+  const outdated = requireCurrentClient(request);
+  if (outdated) return outdated;
   const dbs = databases(env);
   if (!dbs) return json({error:"D1 storage is not fully configured. Bind DB_1 through DB_10 to the ten SLV databases, then redeploy."}, 503);
   try {

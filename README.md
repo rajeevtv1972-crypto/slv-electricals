@@ -92,7 +92,7 @@ On Cloudflare's Free plan, D1 has a **5 GB total storage allowance across the ac
 - All signed-in users share the same records and business settings. Anyone with the shared login can view, edit, or delete documents, so share credentials only with the intended person.
 - The API checks a signed session cookie before allowing access to document or settings endpoints. The password and signing secret belong only in Cloudflare's environment settings.
 - The API currently returns up to 500 recent documents. Export important bills as PDFs and keep appropriate business backups.
-- Legacy documents saved in the current browser are imported only when the cloud document list is empty. Documents in another device's local storage cannot be discovered automatically; import from that device is not automatic.
+- Signing in loads shared history without importing old browser records. Existing browser snapshots are left untouched; they can contain deleted cloud copies as well as local-only records, so do not bulk restore them. Save a copy of any unsaved work before refreshing an older open tab.
 - Clearing history deletes the shared cloud document list for both users and cannot be undone.
 - The app uses ten databases as one logical store, but there is no cross-database SQL transaction. Keep the bindings in place and maintain separate backups.
 - Confirm the business's legal name, GSTIN, applicable tax rate, invoice numbering, and payment terms before issuing real invoices. This app does not submit invoices to the GST portal and is not a replacement for accounting or tax advice.
